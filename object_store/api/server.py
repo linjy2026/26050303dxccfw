@@ -1,0 +1,551 @@
+import asyncio
+import json
+import os
+from typing import Optional, Dict, Any
+from aiohttp import web
+from multidict import CIMultiDictProxy
+
+from object_store.config import Config
+from object_store.storage import BlockStore, MetaStore, BucketStore
+from object_store.multipart import MultipartUploadManager
+from object_store.core import ObjectService, DownloadManager
+from object_store.gc import GarbageCollector
+from object_store.utils.progress import ProgressTracker
+from object_store.api.handlers import (
+    APIResponse, success_response, error_response,
+    parse_range_header, format_content_range
+)
+
+
+class ObjectStorageServer:
+    def __init__(self, config: Optional[Config] = None):
+        self._config = config or Config()
+        self._config.create_directories()
+        self._block_store: Optional[BlockStore] = None
+        self._meta_store: Optional[MetaStore] = None
+        self._bucket_store: Optional[BucketStore] = None
+        self._progress_tracker: Optional[ProgressTracker] = None
+        self._upload_manager: Optional[MultipartUploadManager] = None
+        self._object_service: Optional[ObjectService] = None
+        self._download_manager: Optional[DownloadManager] = None
+        self._gc: Optional[GarbageCollector] = None
+        self._app: Optional[web.Application] = None
+        self._runner: Optional[web.AppRunner] = None
+
+    async def start(self) -> None:
+        self._block_store = BlockStore(self._config)
+        self._meta_store = MetaStore(self._config)
+        self._bucket_store = BucketStore(self._config)
+        self._progress_tracker = ProgressTracker()
+        self._upload_manager = MultipartUploadManager(
+            self._config,
+            self._block_store,
+            self._meta_store,
+            self._bucket_store,
+            self._progress_tracker
+        )
+        self._object_service = ObjectService(
+            self._config,
+            self._block_store,
+            self._meta_store,
+            self._bucket_store,
+            self._upload_manager,
+            self._progress_tracker
+        )
+        self._download_manager = DownloadManager(
+            self._config,
+            self._block_store,
+            self._meta_store,
+            self._progress_tracker
+        )
+        self._gc = GarbageCollector(
+            self._config,
+            self._block_store,
+            self._meta_store
+        )
+        self._app = self._create_application()
+        self._runner = web.AppRunner(self._app)
+        await self._runner.setup()
+        site = web.TCPSite(self._runner, self._config.host, self._config.port)
+        await site.start()
+        await self._gc.start()
+
+    async def stop(self) -> None:
+        if self._gc is not None:
+            await self._gc.stop()
+        if self._runner is not None:
+            await self._runner.cleanup()
+        if self._object_service is not None:
+            self._object_service.close()
+        if self._download_manager is not None:
+            self._download_manager.close()
+        if self._upload_manager is not None:
+            self._upload_manager.close()
+        if self._gc is not None:
+            self._gc.stop()
+        if self._block_store is not None:
+            self._block_store.close()
+        if self._meta_store is not None:
+            self._meta_store.close()
+        if self._bucket_store is not None:
+            self._bucket_store.close()
+
+    def _create_application(self) -> web.Application:
+        app = web.Application(middlewares=[self._error_middleware])
+        app['server'] = self
+        app['config'] = self._config
+        app.router.add_route('GET', '/', self._handle_root)
+        app.router.add_route('GET', '/health', self._handle_health)
+        app.router.add_route('PUT', r'/{bucket:[a-z0-9][a-z0-9.-]*}', self._handle_create_bucket)
+        app.router.add_route('DELETE', r'/{bucket:[a-z0-9][a-z0-9.-]*}', self._handle_delete_bucket)
+        app.router.add_route('GET', r'/{bucket:[a-z0-9][a-z0-9.-]*}', self._handle_list_objects)
+        app.router.add_route('PUT', r'/{bucket:[a-z0-9][a-z0-9.-]*}/{key:.+}', self._handle_put_object)
+        app.router.add_route('GET', r'/{bucket:[a-z0-9][a-z0-9.-]*}/{key:.+}', self._handle_get_object)
+        app.router.add_route('HEAD', r'/{bucket:[a-z0-9][a-z0-9.-]*}/{key:.+}', self._handle_head_object)
+        app.router.add_route('DELETE', r'/{bucket:[a-z0-9][a-z0-9.-]*}/{key:.+}', self._handle_delete_object)
+        app.router.add_route('POST', r'/{bucket:[a-z0-9][a-z0-9.-]*}/{key:.+}?uploads', self._handle_initiate_multipart)
+        app.router.add_route('PUT', r'/{bucket:[a-z0-9][a-z0-9.-]*}/{key:.+}', self._handle_upload_part)
+        app.router.add_route('POST', r'/{bucket:[a-z0-9][a-z0-9.-]*}/{key:.+}', self._handle_complete_multipart)
+        app.router.add_route('DELETE', r'/{bucket:[a-z0-9][a-z0-9.-]*}/{key:.+}', self._handle_abort_multipart)
+        app.router.add_route('GET', r'/progress/upload/{upload_id:.+}', self._handle_get_upload_progress)
+        app.router.add_route('GET', r'/progress/download/{download_id:.+}', self._handle_get_download_progress)
+        app.router.add_route('POST', '/gc', self._handle_run_gc)
+        app.router.add_route('GET', '/gc/status', self._handle_gc_status)
+        return app
+
+    @web.middleware
+    async def _error_middleware(self, request, handler):
+        try:
+            return await handler(request)
+        except web.HTTPException:
+            raise
+        except Exception as e:
+            return web.json_response(
+                {'success': False, 'error': str(e)},
+                status=500
+            )
+
+    async def _handle_root(self, request: web.Request) -> web.Response:
+        return web.json_response({
+            'service': 'ObjectStorage',
+            'version': '1.0.0',
+            'instance_id': self._config.instance_id
+        })
+
+    async def _handle_health(self, request: web.Request) -> web.Response:
+        return web.json_response({'status': 'healthy'})
+
+    async def _handle_create_bucket(self, request: web.Request) -> web.Response:
+        bucket = request.match_info['bucket']
+        bucket_info = self._bucket_store.create_bucket(bucket)
+        if bucket_info is None:
+            return web.json_response(
+                {'success': False, 'error': 'Bucket already exists or invalid name'},
+                status=409
+            )
+        return web.json_response({
+            'success': True,
+            'data': {
+                'bucket': bucket_info.name,
+                'created_at': bucket_info.created_at
+            }
+        }, status=201)
+
+    async def _handle_delete_bucket(self, request: web.Request) -> web.Response:
+        bucket = request.match_info['bucket']
+        if self._bucket_store.delete_bucket(bucket):
+            return web.Response(status=204)
+        return web.json_response(
+            {'success': False, 'error': 'Bucket not found'},
+            status=404
+        )
+
+    async def _handle_list_objects(self, request: web.Request) -> web.Response:
+        bucket = request.match_info['bucket']
+        if not self._bucket_store.bucket_exists(bucket):
+            return web.json_response(
+                {'success': False, 'error': 'Bucket not found'},
+                status=404
+            )
+        prefix = request.query.get('prefix', '')
+        limit = int(request.query.get('limit', 1000))
+        objects = self._object_service.list_objects(bucket, prefix, limit)
+        return web.json_response({
+            'success': True,
+            'data': {
+                'bucket': bucket,
+                'prefix': prefix,
+                'objects': [
+                    {
+                        'key': obj.key,
+                        'size': obj.size,
+                        'etag': obj.etag,
+                        'md5': obj.md5,
+                        'content_type': obj.content_type,
+                        'created_at': obj.created_at,
+                        'updated_at': obj.updated_at,
+                        'metadata': obj.metadata
+                    }
+                    for obj in objects
+                ]
+            }
+        })
+
+    async def _handle_put_object(self, request: web.Request) -> web.Response:
+        bucket = request.match_info['bucket']
+        key = request.match_info['key']
+        if 'uploadId' in request.query:
+            return await self._handle_upload_part(request)
+        if not self._bucket_store.bucket_exists(bucket):
+            return web.json_response(
+                {'success': False, 'error': 'Bucket not found'},
+                status=404
+            )
+        data = await request.read()
+        content_type = request.headers.get('Content-Type', 'application/octet-stream')
+        metadata = {}
+        for header_key, header_value in request.headers.items():
+            if header_key.lower().startswith('x-amz-meta-'):
+                meta_key = header_key[11:]
+                metadata[meta_key] = header_value
+        if len(data) > self._config.block_size:
+            temp_path = os.path.join(self._config.temp_path, f'temp_{os.urandom(8).hex()}')
+            os.makedirs(os.path.dirname(temp_path), exist_ok=True)
+            try:
+                with open(temp_path, 'wb') as f:
+                    f.write(data)
+                result = await self._object_service.put_large_file(
+                    bucket=bucket,
+                    key=key,
+                    file_path=temp_path,
+                    content_type=content_type,
+                    metadata=metadata
+                )
+            finally:
+                if os.path.exists(temp_path):
+                    os.remove(temp_path)
+        else:
+            result = await self._object_service.put_object(
+                bucket=bucket,
+                key=key,
+                data=data,
+                content_type=content_type,
+                metadata=metadata
+            )
+        if result.success:
+            headers = {
+                'ETag': f'"{result.etag}"',
+                'Content-MD5': result.md5,
+                'X-Upload-Id': result.upload_id or ''
+            }
+            return web.json_response({
+                'success': True,
+                'data': {
+                    'bucket': result.bucket,
+                    'key': result.key,
+                    'size': result.size,
+                    'etag': result.etag,
+                    'md5': result.md5,
+                    'upload_id': result.upload_id
+                }
+            }, headers=headers, status=201)
+        return web.json_response(
+            {'success': False, 'error': result.error},
+            status=500
+        )
+
+    async def _handle_get_object(self, request: web.Request) -> web.Response:
+        bucket = request.match_info['bucket']
+        key = request.match_info['key']
+        if not self._bucket_store.bucket_exists(bucket):
+            return web.json_response(
+                {'success': False, 'error': 'Bucket not found'},
+                status=404
+            )
+        metadata = self._download_manager.get_object_metadata(bucket, key)
+        if metadata is None:
+            return web.json_response(
+                {'success': False, 'error': 'Object not found'},
+                status=404
+            )
+        range_header = request.headers.get('Range')
+        range_info = None
+        if range_header:
+            range_info = parse_range_header(range_header, metadata.size)
+        stream = self._download_manager.stream_object(
+            bucket=bucket,
+            key=key,
+            chunk_size=8192,
+            range_start=range_info[0] if range_info else None,
+            range_end=range_info[1] if range_info else None
+        )
+        response = web.StreamResponse()
+        response.headers['ETag'] = f'"{metadata.etag}"'
+        response.headers['Content-MD5'] = metadata.md5
+        if metadata.content_type:
+            response.headers['Content-Type'] = metadata.content_type
+        if range_info:
+            start, end = range_info
+            content_length = end - start + 1
+            response.headers['Content-Length'] = str(content_length)
+            response.headers['Content-Range'] = format_content_range(start, end, metadata.size)
+            response.set_status(206)
+        else:
+            response.headers['Content-Length'] = str(metadata.size)
+            response.set_status(200)
+        for meta_key, meta_value in metadata.metadata.items():
+            response.headers[f'X-Amz-Meta-{meta_key}'] = meta_value
+        await response.prepare(request)
+        async for chunk in stream:
+            await response.write(chunk)
+        return response
+
+    async def _handle_head_object(self, request: web.Request) -> web.Response:
+        bucket = request.match_info['bucket']
+        key = request.match_info['key']
+        if not self._bucket_store.bucket_exists(bucket):
+            return web.Response(status=404)
+        result = self._object_service.head_object(bucket, key)
+        if not result.exists:
+            return web.Response(status=404)
+        metadata = result.metadata
+        headers = {
+            'Content-Length': str(metadata.size),
+            'ETag': f'"{metadata.etag}"',
+            'Content-MD5': metadata.md5,
+            'Last-Modified': str(metadata.updated_at)
+        }
+        if metadata.content_type:
+            headers['Content-Type'] = metadata.content_type
+        for meta_key, meta_value in metadata.metadata.items():
+            headers[f'X-Amz-Meta-{meta_key}'] = meta_value
+        return web.Response(headers=headers, status=200)
+
+    async def _handle_delete_object(self, request: web.Request) -> web.Response:
+        bucket = request.match_info['bucket']
+        key = request.match_info['key']
+        if 'uploadId' in request.query:
+            return await self._handle_abort_multipart(request)
+        if not self._bucket_store.bucket_exists(bucket):
+            return web.json_response(
+                {'success': False, 'error': 'Bucket not found'},
+                status=404
+            )
+        if self._object_service.delete_object(bucket, key):
+            return web.Response(status=204)
+        return web.json_response(
+            {'success': False, 'error': 'Object not found'},
+            status=404
+        )
+
+    async def _handle_initiate_multipart(self, request: web.Request) -> web.Response:
+        bucket = request.match_info['bucket']
+        key = request.match_info['key']
+        if not self._bucket_store.bucket_exists(bucket):
+            return web.json_response(
+                {'success': False, 'error': 'Bucket not found'},
+                status=404
+            )
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        total_size = body.get('total_size')
+        total_parts = body.get('total_parts')
+        metadata = body.get('metadata', {})
+        upload_id = await self._upload_manager.initiate_upload(
+            bucket=bucket,
+            key=key,
+            total_size=total_size,
+            total_parts=total_parts,
+            metadata=metadata
+        )
+        if upload_id is None:
+            return web.json_response(
+                {'success': False, 'error': 'Failed to initiate multipart upload'},
+                status=500
+            )
+        return web.json_response({
+            'success': True,
+            'data': {
+                'bucket': bucket,
+                'key': key,
+                'upload_id': upload_id
+            }
+        }, status=201)
+
+    async def _handle_upload_part(self, request: web.Request) -> web.Response:
+        bucket = request.match_info['bucket']
+        key = request.match_info['key']
+        upload_id = request.query.get('uploadId')
+        part_number_str = request.query.get('partNumber')
+        if not upload_id or not part_number_str:
+            return web.json_response(
+                {'success': False, 'error': 'Missing uploadId or partNumber'},
+                status=400
+            )
+        try:
+            part_number = int(part_number_str)
+        except ValueError:
+            return web.json_response(
+                {'success': False, 'error': 'Invalid partNumber'},
+                status=400
+            )
+        data = await request.read()
+        expected_md5 = request.headers.get('Content-MD5')
+        part_info = await self._upload_manager.upload_part(
+            upload_id=upload_id,
+            part_number=part_number,
+            data=data,
+            expected_md5=expected_md5
+        )
+        if part_info is None:
+            return web.json_response(
+                {'success': False, 'error': 'Failed to upload part'},
+                status=400
+            )
+        return web.json_response({
+            'success': True,
+            'data': {
+                'part_number': part_info.part_number,
+                'etag': part_info.etag,
+                'size': part_info.size
+            }
+        }, headers={'ETag': f'"{part_info.etag}"'})
+
+    async def _handle_complete_multipart(self, request: web.Request) -> web.Response:
+        bucket = request.match_info['bucket']
+        key = request.match_info['key']
+        upload_id = request.query.get('uploadId')
+        if not upload_id:
+            return web.json_response(
+                {'success': False, 'error': 'Missing uploadId'},
+                status=400
+            )
+        try:
+            body = await request.json()
+        except Exception:
+            body = {}
+        parts = body.get('parts')
+        result = await self._upload_manager.complete_upload(
+            upload_id=upload_id,
+            parts=parts
+        )
+        if result.success:
+            return web.json_response({
+                'success': True,
+                'data': {
+                    'bucket': result.bucket,
+                    'key': result.key,
+                    'size': result.size,
+                    'etag': result.etag,
+                    'md5': result.md5
+                }
+            }, headers={'ETag': f'"{result.etag}"'})
+        return web.json_response(
+            {'success': False, 'error': result.error},
+            status=400
+        )
+
+    async def _handle_abort_multipart(self, request: web.Request) -> web.Response:
+        upload_id = request.query.get('uploadId')
+        if not upload_id:
+            return web.json_response(
+                {'success': False, 'error': 'Missing uploadId'},
+                status=400
+            )
+        if await self._upload_manager.abort_upload(upload_id):
+            return web.Response(status=204)
+        return web.json_response(
+            {'success': False, 'error': 'Upload not found or already completed'},
+            status=404
+        )
+
+    async def _handle_get_upload_progress(self, request: web.Request) -> web.Response:
+        upload_id = request.match_info['upload_id']
+        progress = self._progress_tracker.get_upload_progress(upload_id)
+        if progress is None:
+            return web.json_response(
+                {'success': False, 'error': 'Upload not found'},
+                status=404
+            )
+        return web.json_response({
+            'success': True,
+            'data': {
+                'upload_id': progress.upload_id,
+                'bucket': progress.bucket,
+                'key': progress.key,
+                'total_size': progress.total_size,
+                'uploaded_size': progress.uploaded_size,
+                'percentage': progress.percentage(),
+                'total_parts': progress.total_parts,
+                'completed_parts': progress.completed_parts,
+                'status': progress.status.value,
+                'speed_bps': progress.speed_bytes_per_second(),
+                'estimated_remaining_seconds': progress.estimated_remaining_seconds(),
+                'etag': progress.etag,
+                'error_message': progress.error_message
+            }
+        })
+
+    async def _handle_get_download_progress(self, request: web.Request) -> web.Response:
+        download_id = request.match_info['download_id']
+        progress = self._progress_tracker.get_download_progress(download_id)
+        if progress is None:
+            return web.json_response(
+                {'success': False, 'error': 'Download not found'},
+                status=404
+            )
+        return web.json_response({
+            'success': True,
+            'data': {
+                'download_id': progress.download_id,
+                'bucket': progress.bucket,
+                'key': progress.key,
+                'total_size': progress.total_size,
+                'downloaded_size': progress.downloaded_size,
+                'percentage': progress.percentage(),
+                'status': progress.status.value,
+                'speed_bps': progress.speed_bytes_per_second(),
+                'estimated_remaining_seconds': progress.estimated_remaining_seconds(),
+                'error_message': progress.error_message
+            }
+        })
+
+    async def _handle_run_gc(self, request: web.Request) -> web.Response:
+        stats = await self._gc.run_gc()
+        return web.json_response({
+            'success': True,
+            'data': {
+                'run_time': stats.run_time,
+                'total_blocks': stats.total_blocks,
+                'referenced_blocks': stats.referenced_blocks,
+                'orphan_blocks': stats.orphan_blocks,
+                'deleted_blocks': stats.deleted_blocks,
+                'deleted_upload_sessions': stats.deleted_upload_sessions,
+                'errors': stats.errors
+            }
+        })
+
+    async def _handle_gc_status(self, request: web.Request) -> web.Response:
+        stats = self._gc.get_last_stats()
+        return web.json_response({
+            'success': True,
+            'data': {
+                'running': self._gc.is_running(),
+                'last_stats': {
+                    'run_time': stats.run_time,
+                    'total_blocks': stats.total_blocks,
+                    'referenced_blocks': stats.referenced_blocks,
+                    'orphan_blocks': stats.orphan_blocks,
+                    'deleted_blocks': stats.deleted_blocks,
+                    'deleted_upload_sessions': stats.deleted_upload_sessions,
+                    'errors': stats.errors
+                } if stats else None
+            }
+        })
+
+
+def create_app(config: Optional[Config] = None) -> web.Application:
+    server = ObjectStorageServer(config)
+    return server._create_application()
