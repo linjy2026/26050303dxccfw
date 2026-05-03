@@ -8,8 +8,8 @@ from multidict import CIMultiDictProxy
 from object_store.config import Config
 from object_store.storage import BlockStore, MetaStore, BucketStore
 from object_store.multipart import MultipartUploadManager
-from object_store.core import ObjectService, DownloadManager
-from object_store.gc import GarbageCollector
+from object_store.core import ObjectService, DownloadManager, VersionManager, ObjectVersion
+from object_store.gc import GarbageCollector, BackupManager, DataScrubber
 from object_store.utils.progress import ProgressTracker
 from object_store.utils.lock_manager import LockManager
 from object_store.api.handlers import (
@@ -30,7 +30,10 @@ class ObjectStorageServer:
         self._upload_manager: Optional[MultipartUploadManager] = None
         self._object_service: Optional[ObjectService] = None
         self._download_manager: Optional[DownloadManager] = None
+        self._version_manager: Optional[VersionManager] = None
         self._gc: Optional[GarbageCollector] = None
+        self._backup_manager: Optional[BackupManager] = None
+        self._scrubber: Optional[DataScrubber] = None
         self._app: Optional[web.Application] = None
         self._runner: Optional[web.AppRunner] = None
 
@@ -43,6 +46,7 @@ class ObjectStorageServer:
             lock_dir=os.path.join(self._config.base_path, 'locks'),
             timeout_seconds=self._config.lock_timeout_seconds
         )
+        self._version_manager = VersionManager(self._config)
         self._upload_manager = MultipartUploadManager(
             self._config,
             self._block_store,
@@ -70,14 +74,31 @@ class ObjectStorageServer:
             self._block_store,
             self._meta_store
         )
+        self._backup_manager = BackupManager(
+            self._config,
+            self._meta_store
+        )
+        self._scrubber = DataScrubber(
+            self._config,
+            self._block_store,
+            self._meta_store,
+            self._version_manager
+        )
         self._app = self._create_application()
         self._runner = web.AppRunner(self._app)
         await self._runner.setup()
         site = web.TCPSite(self._runner, self._config.host, self._config.port)
         await site.start()
         await self._gc.start()
+        await self._backup_manager.start()
+        if self._config.enable_scrubber:
+            await self._scrubber.start()
 
     async def stop(self) -> None:
+        if self._scrubber is not None:
+            await self._scrubber.stop()
+        if self._backup_manager is not None:
+            await self._backup_manager.stop()
         if self._gc is not None:
             await self._gc.stop()
         if self._runner is not None:
@@ -88,8 +109,8 @@ class ObjectStorageServer:
             self._download_manager.close()
         if self._upload_manager is not None:
             self._upload_manager.close()
-        if self._gc is not None:
-            self._gc.stop()
+        if self._version_manager is not None:
+            self._version_manager.close()
         if self._block_store is not None:
             self._block_store.close()
         if self._meta_store is not None:
@@ -120,6 +141,19 @@ class ObjectStorageServer:
         app.router.add_route('GET', r'/progress/download/{download_id:.+}', self._handle_get_download_progress)
         app.router.add_route('POST', '/gc', self._handle_run_gc)
         app.router.add_route('GET', '/gc/status', self._handle_gc_status)
+        app.router.add_route('GET', r'/{bucket:[a-z0-9][a-z0-9.-]*}/{key:.+}/versions', self._handle_list_versions)
+        app.router.add_route('GET', r'/version/{version_id:.+}', self._handle_get_version)
+        app.router.add_route('POST', r'/version/{version_id:.+}/restore', self._handle_restore_version)
+        app.router.add_route('DELETE', r'/version/{version_id:.+}', self._handle_delete_version)
+        app.router.add_route('POST', '/backup', self._handle_create_backup)
+        app.router.add_route('GET', '/backups', self._handle_list_backups)
+        app.router.add_route('POST', r'/backup/{backup_id:.+}/restore', self._handle_restore_backup)
+        app.router.add_route('GET', '/backup/status', self._handle_backup_status)
+        app.router.add_route('POST', '/scrub', self._handle_run_scrub)
+        app.router.add_route('GET', '/scrub/status', self._handle_scrub_status)
+        app.router.add_route('GET', '/scrub/corrupted', self._handle_get_corrupted_blocks)
+        app.router.add_route('GET', r'/{bucket:[a-z0-9][a-z0-9.-]*}/{key:.+}/verify', self._handle_verify_object)
+        app.router.add_route('GET', '/stats', self._handle_get_stats)
         return app
 
     @web.middleware
@@ -135,26 +169,37 @@ class ObjectStorageServer:
             )
 
     async def _handle_root(self, request: web.Request) -> web.Response:
+        features = [
+            'multipart_upload',
+            'resume_upload',
+            'immediate_delete',
+            'streaming_md5',
+            'concurrent_locking',
+            'disk_space_check',
+            'connection_pooling',
+            'read_write_locking',
+        ]
+        if self._config.enable_versioning:
+            features.append('versioning')
+        if self._config.enable_scrubber:
+            features.append('data_scrubber')
         return web.json_response({
             'service': 'ObjectStorage',
-            'version': '1.0.0',
+            'version': '2.0.0',
             'instance_id': self._config.instance_id,
-            'features': [
-                'multipart_upload',
-                'resume_upload',
-                'immediate_delete',
-                'streaming_md5',
-                'concurrent_locking',
-                'disk_space_check'
-            ]
+            'features': features
         })
 
     async def _handle_health(self, request: web.Request) -> web.Response:
         free_space = self._config.get_free_disk_space()
+        connection_stats = self._meta_store.get_stats() if self._meta_store else {}
         return web.json_response({
             'status': 'healthy',
             'free_disk_space_bytes': free_space,
-            'min_required_bytes': self._config.min_free_disk_space
+            'min_required_bytes': self._config.min_free_disk_space,
+            'connection_pool_stats': connection_stats,
+            'versioning_enabled': self._config.enable_versioning,
+            'scrubber_enabled': self._config.enable_scrubber
         })
 
     async def _handle_create_bucket(self, request: web.Request) -> web.Response:
@@ -279,17 +324,37 @@ class ObjectStorageServer:
     async def _handle_get_object(self, request: web.Request) -> web.Response:
         bucket = request.match_info['bucket']
         key = request.match_info['key']
+        version_id = request.query.get('versionId')
         if not self._bucket_store.bucket_exists(bucket):
             return web.json_response(
                 {'success': False, 'error': 'Bucket not found'},
                 status=404
             )
-        metadata = self._download_manager.get_object_metadata(bucket, key)
-        if metadata is None:
-            return web.json_response(
-                {'success': False, 'error': 'Object not found'},
-                status=404
-            )
+        if version_id and self._version_manager:
+            version = self._version_manager.get_version(version_id)
+            if version is None:
+                return web.json_response(
+                    {'success': False, 'error': 'Version not found'},
+                    status=404
+                )
+            from object_store.core.object_service import PutResult
+            metadata = {
+                'bucket': version.bucket,
+                'key': version.key,
+                'size': version.size,
+                'etag': version.etag,
+                'md5': version.md5,
+                'content_type': version.content_type,
+                'metadata': version.metadata,
+                'block_index': version.block_index
+            }
+        else:
+            metadata = self._download_manager.get_object_metadata(bucket, key)
+            if metadata is None:
+                return web.json_response(
+                    {'success': False, 'error': 'Object not found'},
+                    status=404
+                )
         range_header = request.headers.get('Range')
         range_info = None
         if range_header:
@@ -315,7 +380,9 @@ class ObjectStorageServer:
         else:
             response.headers['Content-Length'] = str(metadata.size)
             response.set_status(200)
-        for meta_key, meta_value in metadata.metadata.items():
+        if version_id:
+            response.headers['X-Version-Id'] = version_id
+        for meta_key, meta_value in (metadata.metadata or {}).items():
             response.headers[f'X-Amz-Meta-{meta_key}'] = meta_value
         await response.prepare(request)
         async for chunk in stream:
@@ -657,6 +724,229 @@ class ObjectStorageServer:
                     'deleted_upload_sessions': stats.deleted_upload_sessions,
                     'errors': stats.errors
                 } if stats else None
+            }
+        })
+
+    async def _handle_list_versions(self, request: web.Request) -> web.Response:
+        bucket = request.match_info['bucket']
+        key = request.match_info['key']
+        limit = int(request.query.get('limit', 100))
+        if not self._config.enable_versioning:
+            return web.json_response(
+                {'success': False, 'error': 'Versioning is not enabled'},
+                status=400
+            )
+        if not self._bucket_store.bucket_exists(bucket):
+            return web.json_response(
+                {'success': False, 'error': 'Bucket not found'},
+                status=404
+            )
+        versions = self._version_manager.list_versions(bucket, key, limit)
+        return web.json_response({
+            'success': True,
+            'data': {
+                'bucket': bucket,
+                'key': key,
+                'versions': [v.to_dict() for v in versions]
+            }
+        })
+
+    async def _handle_get_version(self, request: web.Request) -> web.Response:
+        version_id = request.match_info['version_id']
+        if not self._config.enable_versioning:
+            return web.json_response(
+                {'success': False, 'error': 'Versioning is not enabled'},
+                status=400
+            )
+        version = self._version_manager.get_version(version_id)
+        if version is None:
+            return web.json_response(
+                {'success': False, 'error': 'Version not found'},
+                status=404
+            )
+        return web.json_response({
+            'success': True,
+            'data': version.to_dict()
+        })
+
+    async def _handle_restore_version(self, request: web.Request) -> web.Response:
+        version_id = request.match_info['version_id']
+        if not self._config.enable_versioning:
+            return web.json_response(
+                {'success': False, 'error': 'Versioning is not enabled'},
+                status=400
+            )
+        try:
+            with self._lock_manager.acquire_object_lock(
+                'temp', 'temp'
+            ):
+                obj = self._version_manager.restore_version(version_id)
+                if obj is None:
+                    return web.json_response(
+                        {'success': False, 'error': 'Version not found or failed to restore'},
+                        status=404
+                    )
+                return web.json_response({
+                    'success': True,
+                    'data': {
+                        'bucket': obj.bucket,
+                        'key': obj.key,
+                        'size': obj.size,
+                        'etag': obj.etag,
+                        'md5': obj.md5,
+                        'restored_at': obj.updated_at
+                    }
+                })
+        except Exception:
+            return web.json_response(
+                {'success': False, 'error': 'Failed to restore version'},
+                status=500
+            )
+
+    async def _handle_delete_version(self, request: web.Request) -> web.Response:
+        version_id = request.match_info['version_id']
+        if not self._config.enable_versioning:
+            return web.json_response(
+                {'success': False, 'error': 'Versioning is not enabled'},
+                status=400
+            )
+        if self._version_manager.delete_version(version_id):
+            return web.Response(status=204)
+        return web.json_response(
+            {'success': False, 'error': 'Version not found'},
+            status=404
+        )
+
+    async def _handle_create_backup(self, request: web.Request) -> web.Response:
+        stats = await self._backup_manager.create_backup()
+        if stats is None:
+            return web.json_response(
+                {'success': False, 'error': 'Failed to create backup'},
+                status=500
+            )
+        return web.json_response({
+            'success': True,
+            'data': {
+                'backup_id': stats.backup_id,
+                'created_at': stats.created_at,
+                'size_bytes': stats.size_bytes,
+                'is_valid': stats.is_valid
+            }
+        })
+
+    async def _handle_list_backups(self, request: web.Request) -> web.Response:
+        backups = self._backup_manager.list_backups()
+        return web.json_response({
+            'success': True,
+            'data': {
+                'backups': [
+                    {
+                        'backup_id': b.backup_id,
+                        'created_at': b.created_at,
+                        'size_bytes': b.size_bytes,
+                        'is_valid': b.is_valid
+                    }
+                    for b in backups
+                ]
+            }
+        })
+
+    async def _handle_restore_backup(self, request: web.Request) -> web.Response:
+        backup_id = request.match_info['backup_id']
+        if self._backup_manager.restore_backup(backup_id):
+            return web.json_response({
+                'success': True,
+                'data': {
+                    'backup_id': backup_id,
+                    'restored_at': time.time()
+                }
+            })
+        return web.json_response(
+            {'success': False, 'error': 'Backup not found or failed to restore'},
+            status=404
+        )
+
+    async def _handle_backup_status(self, request: web.Request) -> web.Response:
+        last_backup = self._backup_manager.get_last_backup()
+        return web.json_response({
+            'success': True,
+            'data': {
+                'running': self._backup_manager.is_running(),
+                'last_backup': {
+                    'backup_id': last_backup.backup_id,
+                    'created_at': last_backup.created_at,
+                    'size_bytes': last_backup.size_bytes
+                } if last_backup else None
+            }
+        })
+
+    async def _handle_run_scrub(self, request: web.Request) -> web.Response:
+        stats = await self._scrubber.run_scrub()
+        return web.json_response({
+            'success': True,
+            'data': {
+                'run_time': stats.run_time,
+                'total_blocks_scanned': stats.total_blocks_scanned,
+                'corrupted_blocks': stats.corrupted_blocks,
+                'missing_blocks': stats.missing_blocks,
+                'errors': stats.errors,
+                'corrupted_block_hashes': stats.corrupted_block_hashes
+            }
+        })
+
+    async def _handle_scrub_status(self, request: web.Request) -> web.Response:
+        stats = self._scrubber.get_last_stats()
+        return web.json_response({
+            'success': True,
+            'data': {
+                'running': self._scrubber.is_running(),
+                'scrubber_enabled': self._config.enable_scrubber,
+                'last_stats': {
+                    'run_time': stats.run_time,
+                    'total_blocks_scanned': stats.total_blocks_scanned,
+                    'corrupted_blocks': stats.corrupted_blocks,
+                    'missing_blocks': stats.missing_blocks,
+                    'errors': stats.errors
+                } if stats else None
+            }
+        })
+
+    async def _handle_get_corrupted_blocks(self, request: web.Request) -> web.Response:
+        corrupted = self._scrubber.get_corrupted_blocks()
+        return web.json_response({
+            'success': True,
+            'data': {
+                'corrupted_count': len(corrupted),
+                'corrupted_block_hashes': list(corrupted)
+            }
+        })
+
+    async def _handle_verify_object(self, request: web.Request) -> web.Response:
+        bucket = request.match_info['bucket']
+        key = request.match_info['key']
+        version_id = request.query.get('versionId')
+        if not self._bucket_store.bucket_exists(bucket):
+            return web.json_response(
+                {'success': False, 'error': 'Bucket not found'},
+                status=404
+            )
+        result = await self._scrubber.verify_object(bucket, key, version_id)
+        return web.json_response({
+            'success': True,
+            'data': result
+        })
+
+    async def _handle_get_stats(self, request: web.Request) -> web.Response:
+        connection_stats = self._meta_store.get_stats() if self._meta_store else {}
+        return web.json_response({
+            'success': True,
+            'data': {
+                'connection_pool': connection_stats,
+                'versioning_enabled': self._config.enable_versioning,
+                'scrubber_enabled': self._config.enable_scrubber,
+                'scrubber_running': self._scrubber.is_running() if self._scrubber else False,
+                'backup_running': self._backup_manager.is_running() if self._backup_manager else False,
+                'gc_running': self._gc.is_running() if self._gc else False
             }
         })
 
