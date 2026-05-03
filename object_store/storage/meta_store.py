@@ -3,7 +3,7 @@ import json
 import time
 import threading
 from dataclasses import dataclass, asdict
-from typing import Optional, List, Dict, Any
+from typing import Optional, List, Dict, Any, Set
 from contextlib import contextmanager
 from enum import Enum
 
@@ -374,6 +374,50 @@ class MetaStore:
                 data['block_index'] = json.loads(data['block_index']) if data['block_index'] else []
                 objects.append(ObjectMetadata.from_dict(data))
         return objects
+
+    def get_object_block_hashes(self, bucket: str, key: str) -> Set[str]:
+        block_hashes = set()
+        obj = self.get_object(bucket, key)
+        if obj is None:
+            return block_hashes
+        for block_info in obj.block_index:
+            if 'hash' in block_info:
+                block_hashes.add(block_info['hash'])
+        return block_hashes
+
+    def is_block_referenced_elsewhere(
+        self,
+        block_hash: str,
+        exclude_bucket: Optional[str] = None,
+        exclude_key: Optional[str] = None
+    ) -> bool:
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            if exclude_bucket and exclude_key:
+                cursor.execute('''
+                    SELECT block_index FROM objects 
+                    WHERE NOT (bucket = ? AND key = ?)
+                ''', (exclude_bucket, exclude_key))
+            else:
+                cursor.execute('SELECT block_index FROM objects')
+            for row in cursor.fetchall():
+                try:
+                    block_index = json.loads(row[0])
+                    for block_info in block_index:
+                        if block_info.get('hash') == block_hash:
+                            return True
+                except Exception:
+                    pass
+            cursor.execute('SELECT parts FROM upload_sessions')
+            for row in cursor.fetchall():
+                try:
+                    parts = json.loads(row[0])
+                    for part_data in parts.values():
+                        if part_data.get('block_hash') == block_hash:
+                            return True
+                except Exception:
+                    pass
+        return False
 
     def get_all_block_references(self) -> set:
         block_hashes = set()

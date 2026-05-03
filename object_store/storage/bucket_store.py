@@ -36,6 +36,19 @@ class BucketStore:
         self._db_path = config.metadata_db_path
         self._local = threading.local()
         os.makedirs(self._buckets_path, exist_ok=True)
+        self._init_db()
+
+    def _init_db(self):
+        with self._get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute('''
+                CREATE TABLE IF NOT EXISTS buckets (
+                    name TEXT PRIMARY KEY NOT NULL,
+                    created_at REAL NOT NULL,
+                    metadata TEXT
+                )
+            ''')
+            conn.commit()
 
     @contextmanager
     def _get_connection(self):
