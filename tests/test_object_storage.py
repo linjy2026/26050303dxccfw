@@ -17,6 +17,7 @@ from object_store.gc import GarbageCollector
 from object_store.utils.progress import ProgressTracker
 from object_store.utils.checksum import compute_md5
 from object_store.utils.memory_map import MemoryMappedReader, MemoryMappedWriter
+from object_store.utils.lock_manager import LockManager
 
 
 class TestBlockStore(unittest.TestCase):
@@ -149,9 +150,13 @@ class TestMultipartUploadManager(unittest.TestCase):
         self.meta_store = MetaStore(self.config)
         self.bucket_store = BucketStore(self.config)
         self.progress_tracker = ProgressTracker()
+        self.lock_manager = LockManager(
+            lock_dir=os.path.join(self.temp_dir, 'locks'),
+            timeout_seconds=self.config.lock_timeout_seconds
+        )
         self.upload_manager = MultipartUploadManager(
-            self.config, self.block_store, self.meta_store, 
-            self.bucket_store, self.progress_tracker
+            self.config, self.block_store, self.meta_store,
+            self.bucket_store, self.progress_tracker, self.lock_manager
         )
         self.bucket_store.create_bucket('test-bucket')
 
@@ -206,9 +211,13 @@ class TestObjectService(unittest.TestCase):
         self.meta_store = MetaStore(self.config)
         self.bucket_store = BucketStore(self.config)
         self.progress_tracker = ProgressTracker()
+        self.lock_manager = LockManager(
+            lock_dir=os.path.join(self.temp_dir, 'locks'),
+            timeout_seconds=self.config.lock_timeout_seconds
+        )
         self.upload_manager = MultipartUploadManager(
-            self.config, self.block_store, self.meta_store, 
-            self.bucket_store, self.progress_tracker
+            self.config, self.block_store, self.meta_store,
+            self.bucket_store, self.progress_tracker, self.lock_manager
         )
         self.object_service = ObjectService(
             self.config, self.block_store, self.meta_store,

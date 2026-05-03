@@ -83,9 +83,31 @@ class ObjectStorageClient:
             async with session.get(f"{self.base_url}/progress/upload/{upload_id}") as resp:
                 return await resp.json()
 
+    async def resume_upload(self, upload_id: str) -> dict:
+        async with aiohttp.ClientSession() as session:
+            async with session.post(f"{self.base_url}/upload/{upload_id}/resume") as resp:
+                return await resp.json()
+
+    async def list_uploaded_parts(self, upload_id: str) -> dict:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(f"{self.base_url}/upload/{upload_id}/parts") as resp:
+                return await resp.json()
+
+    async def delete_object_immediate(self, bucket: str, key: str) -> dict:
+        async with aiohttp.ClientSession() as session:
+            async with session.delete(f"{self.base_url}/{bucket}/{key}?immediate=true") as resp:
+                if resp.status == 204:
+                    return {"success": True}
+                return await resp.json()
+
     async def run_gc(self) -> dict:
         async with aiohttp.ClientSession() as session:
             async with session.post(f"{self.base_url}/gc") as resp:
+                return await resp.json()
+
+    async def get_health(self) -> dict:
+        async with aiohttp.ClientSession() as session:
+            async with session.get(f"{self.base_url}/health") as resp:
                 return await resp.json()
 
 

@@ -1,7 +1,7 @@
 import asyncio
 import json
 import os
-from typing import Optional, Dict, Any
+from typing import Optional, Dict, Any, Set
 from aiohttp import web
 from multidict import CIMultiDictProxy
 
@@ -11,6 +11,7 @@ from object_store.multipart import MultipartUploadManager
 from object_store.core import ObjectService, DownloadManager
 from object_store.gc import GarbageCollector
 from object_store.utils.progress import ProgressTracker
+from object_store.utils.lock_manager import LockManager
 from object_store.api.handlers import (
     APIResponse, success_response, error_response,
     parse_range_header, format_content_range
@@ -25,6 +26,7 @@ class ObjectStorageServer:
         self._meta_store: Optional[MetaStore] = None
         self._bucket_store: Optional[BucketStore] = None
         self._progress_tracker: Optional[ProgressTracker] = None
+        self._lock_manager: Optional[LockManager] = None
         self._upload_manager: Optional[MultipartUploadManager] = None
         self._object_service: Optional[ObjectService] = None
         self._download_manager: Optional[DownloadManager] = None
@@ -37,12 +39,17 @@ class ObjectStorageServer:
         self._meta_store = MetaStore(self._config)
         self._bucket_store = BucketStore(self._config)
         self._progress_tracker = ProgressTracker()
+        self._lock_manager = LockManager(
+            lock_dir=os.path.join(self._config.base_path, 'locks'),
+            timeout_seconds=self._config.lock_timeout_seconds
+        )
         self._upload_manager = MultipartUploadManager(
             self._config,
             self._block_store,
             self._meta_store,
             self._bucket_store,
-            self._progress_tracker
+            self._progress_tracker,
+            self._lock_manager
         )
         self._object_service = ObjectService(
             self._config,
@@ -107,6 +114,8 @@ class ObjectStorageServer:
         app.router.add_route('PUT', r'/{bucket:[a-z0-9][a-z0-9.-]*}/{key:.+}', self._handle_upload_part)
         app.router.add_route('POST', r'/{bucket:[a-z0-9][a-z0-9.-]*}/{key:.+}', self._handle_complete_multipart)
         app.router.add_route('DELETE', r'/{bucket:[a-z0-9][a-z0-9.-]*}/{key:.+}', self._handle_abort_multipart)
+        app.router.add_route('POST', r'/upload/{upload_id:.+}/resume', self._handle_resume_upload)
+        app.router.add_route('GET', r'/upload/{upload_id:.+}/parts', self._handle_list_uploaded_parts)
         app.router.add_route('GET', r'/progress/upload/{upload_id:.+}', self._handle_get_upload_progress)
         app.router.add_route('GET', r'/progress/download/{download_id:.+}', self._handle_get_download_progress)
         app.router.add_route('POST', '/gc', self._handle_run_gc)
@@ -129,11 +138,24 @@ class ObjectStorageServer:
         return web.json_response({
             'service': 'ObjectStorage',
             'version': '1.0.0',
-            'instance_id': self._config.instance_id
+            'instance_id': self._config.instance_id,
+            'features': [
+                'multipart_upload',
+                'resume_upload',
+                'immediate_delete',
+                'streaming_md5',
+                'concurrent_locking',
+                'disk_space_check'
+            ]
         })
 
     async def _handle_health(self, request: web.Request) -> web.Response:
-        return web.json_response({'status': 'healthy'})
+        free_space = self._config.get_free_disk_space()
+        return web.json_response({
+            'status': 'healthy',
+            'free_disk_space_bytes': free_space,
+            'min_required_bytes': self._config.min_free_disk_space
+        })
 
     async def _handle_create_bucket(self, request: web.Request) -> web.Response:
         bucket = request.match_info['bucket']
@@ -321,6 +343,17 @@ class ObjectStorageServer:
             headers[f'X-Amz-Meta-{meta_key}'] = meta_value
         return web.Response(headers=headers, status=200)
 
+    async def _delete_blocks_immediately(self, bucket: str, key: str) -> int:
+        block_hashes = self._meta_store.get_object_block_hashes(bucket, key)
+        deleted_count = 0
+        for block_hash in block_hashes:
+            if not self._meta_store.is_block_referenced_elsewhere(
+                block_hash, exclude_bucket=bucket, exclude_key=key
+            ):
+                if self._block_store.delete_block(block_hash):
+                    deleted_count += 1
+        return deleted_count
+
     async def _handle_delete_object(self, request: web.Request) -> web.Response:
         bucket = request.match_info['bucket']
         key = request.match_info['key']
@@ -331,12 +364,29 @@ class ObjectStorageServer:
                 {'success': False, 'error': 'Bucket not found'},
                 status=404
             )
-        if self._object_service.delete_object(bucket, key):
-            return web.Response(status=204)
-        return web.json_response(
-            {'success': False, 'error': 'Object not found'},
-            status=404
-        )
+        immediate_delete = request.query.get('immediate', '').lower() == 'true'
+        immediate_delete = immediate_delete or self._config.enable_immediate_delete
+        try:
+            with self._lock_manager.acquire_object_lock(bucket, key):
+                if immediate_delete:
+                    deleted_blocks = await self._delete_blocks_immediately(bucket, key)
+                else:
+                    deleted_blocks = 0
+                deleted = self._object_service.delete_object(bucket, key)
+                if deleted:
+                    response_data = {'success': True}
+                    if immediate_delete:
+                        response_data['deleted_blocks'] = deleted_blocks
+                    return web.json_response(response_data, status=204 if not immediate_delete else 200)
+                return web.json_response(
+                    {'success': False, 'error': 'Object not found'},
+                    status=404
+                )
+        except Exception:
+            return web.json_response(
+                {'success': False, 'error': 'Failed to acquire lock'},
+                status=500
+            )
 
     async def _handle_initiate_multipart(self, request: web.Request) -> web.Response:
         bucket = request.match_info['bucket']
@@ -353,6 +403,14 @@ class ObjectStorageServer:
         total_size = body.get('total_size')
         total_parts = body.get('total_parts')
         metadata = body.get('metadata', {})
+        if total_size is not None:
+            if not self._config.check_disk_space(total_size):
+                free = self._config.get_free_disk_space()
+                required = total_size + self._config.min_free_disk_space
+                return web.json_response({
+                    'success': False,
+                    'error': f'Insufficient disk space. Free: {free} bytes, Required: {required} bytes'
+                }, status=507)
         upload_id = await self._upload_manager.initiate_upload(
             bucket=bucket,
             key=key,
@@ -392,6 +450,14 @@ class ObjectStorageServer:
                 status=400
             )
         data = await request.read()
+        data_size = len(data)
+        if not self._config.check_disk_space(data_size):
+            free = self._config.get_free_disk_space()
+            required = data_size + self._config.min_free_disk_space
+            return web.json_response({
+                'success': False,
+                'error': f'Insufficient disk space. Free: {free} bytes, Required: {required} bytes'
+            }, status=507)
         expected_md5 = request.headers.get('Content-MD5')
         part_info = await self._upload_manager.upload_part(
             upload_id=upload_id,
@@ -431,6 +497,11 @@ class ObjectStorageServer:
             upload_id=upload_id,
             parts=parts
         )
+        if result is None:
+            return web.json_response(
+                {'success': False, 'error': 'Upload not found'},
+                status=404
+            )
         if result.success:
             return web.json_response({
                 'success': True,
@@ -442,6 +513,11 @@ class ObjectStorageServer:
                     'md5': result.md5
                 }
             }, headers={'ETag': f'"{result.etag}"'})
+        if 'Insufficient disk space' in result.error:
+            return web.json_response(
+                {'success': False, 'error': result.error},
+                status=507
+            )
         return web.json_response(
             {'success': False, 'error': result.error},
             status=400
@@ -460,6 +536,45 @@ class ObjectStorageServer:
             {'success': False, 'error': 'Upload not found or already completed'},
             status=404
         )
+
+    async def _handle_resume_upload(self, request: web.Request) -> web.Response:
+        upload_id = request.match_info['upload_id']
+        resume_info = self._upload_manager.resume_upload_session(upload_id)
+        if resume_info is None:
+            return web.json_response(
+                {'success': False, 'error': 'Upload not found or already completed'},
+                status=404
+            )
+        return web.json_response({
+            'success': True,
+            'data': resume_info
+        })
+
+    async def _handle_list_uploaded_parts(self, request: web.Request) -> web.Response:
+        upload_id = request.match_info['upload_id']
+        parts = self._upload_manager.get_uploaded_parts(upload_id)
+        if not parts:
+            session = self._upload_manager.get_upload_session(upload_id)
+            if session is None:
+                return web.json_response(
+                    {'success': False, 'error': 'Upload not found'},
+                    status=404
+                )
+        return web.json_response({
+            'success': True,
+            'data': {
+                'upload_id': upload_id,
+                'parts': [
+                    {
+                        'part_number': p.part_number,
+                        'size': p.size,
+                        'etag': p.etag,
+                        'md5': p.md5
+                    }
+                    for p in parts
+                ]
+            }
+        })
 
     async def _handle_get_upload_progress(self, request: web.Request) -> web.Response:
         upload_id = request.match_info['upload_id']

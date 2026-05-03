@@ -2,6 +2,7 @@ import os
 import uuid
 from dataclasses import dataclass, field
 from typing import Optional
+import shutil
 
 
 @dataclass
@@ -18,6 +19,11 @@ class Config:
     host: str = "127.0.0.1"
     port: int = 8080
     instance_id: str = field(default_factory=lambda: str(uuid.uuid4())[:8])
+    
+    min_free_disk_space: int = 100 * 1024 * 1024  # 100MB minimum free space
+    lock_timeout_seconds: int = 30  # Lock acquisition timeout
+    enable_immediate_delete: bool = False  # Immediately delete blocks on object deletion
+    md5_chunk_size: int = 64 * 1024  # 64KB chunks for streaming MD5
 
     def __post_init__(self):
         if not os.path.isabs(self.base_path):
@@ -52,3 +58,15 @@ class Config:
             self.upload_sessions_path
         ]:
             os.makedirs(path, exist_ok=True)
+
+    def get_free_disk_space(self) -> int:
+        try:
+            usage = shutil.disk_usage(self.base_path)
+            return usage.free
+        except Exception:
+            return 0
+
+    def check_disk_space(self, required_bytes: int = 0) -> bool:
+        free = self.get_free_disk_space()
+        required = required_bytes + self.min_free_disk_space
+        return free >= required
