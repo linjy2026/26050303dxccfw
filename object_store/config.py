@@ -24,6 +24,18 @@ class Config:
     lock_timeout_seconds: int = 30  # Lock acquisition timeout
     enable_immediate_delete: bool = False  # Immediately delete blocks on object deletion
     md5_chunk_size: int = 64 * 1024  # 64KB chunks for streaming MD5
+    
+    enable_versioning: bool = False  # Enable object versioning
+    max_versions_per_object: int = 100  # Maximum versions per object
+    
+    backup_interval_seconds: int = 3600  # 1 hour backup interval
+    max_backup_count: int = 24  # Keep last 24 backups
+    
+    scrubber_interval_seconds: int = 21600  # 6 hours scrub interval
+    enable_scrubber: bool = False  # Enable data scrubber
+    scrubber_batch_size: int = 100  # Scrubber batch size
+    
+    connection_pool_size: int = 10  # SQLite connection pool size
 
     def __post_init__(self):
         if not os.path.isabs(self.base_path):

@@ -8,6 +8,7 @@ from contextlib import contextmanager
 from enum import Enum
 
 from object_store.config import Config
+from object_store.utils.connection_pool import ConnectionPool, ReadWriteLock
 
 
 class UploadStatus(Enum):
@@ -116,26 +117,19 @@ class MetaStore:
     def __init__(self, config: Config):
         self._config = config
         self._db_path = config.metadata_db_path
-        self._lock = threading.RLock()
-        self._local = threading.local()
+        self._pool_size = config.connection_pool_size
+
+        self._connection_pool = ConnectionPool(
+            db_path=self._db_path,
+            pool_size=self._pool_size
+        )
+
+        self._rw_lock = ReadWriteLock()
+
         self._init_db()
 
-    @contextmanager
-    def _get_connection(self):
-        if not hasattr(self._local, 'conn'):
-            self._local.conn = sqlite3.connect(
-                self._db_path,
-                check_same_thread=False,
-                isolation_level=None
-            )
-            self._local.conn.execute("PRAGMA journal_mode=WAL")
-            self._local.conn.execute("PRAGMA synchronous=NORMAL")
-            self._local.conn.execute("PRAGMA busy_timeout=30000")
-            self._local.conn.row_factory = sqlite3.Row
-        yield self._local.conn
-
     def _init_db(self):
-        with self._get_connection() as conn:
+        with self._connection_pool.get_connection() as conn:
             cursor = conn.cursor()
             cursor.execute('''
                 CREATE TABLE IF NOT EXISTS objects (
@@ -175,6 +169,21 @@ class MetaStore:
                 )
             ''')
             cursor.execute('''
+                CREATE TABLE IF NOT EXISTS object_versions (
+                    version_id TEXT PRIMARY KEY NOT NULL,
+                    bucket TEXT NOT NULL,
+                    key TEXT NOT NULL,
+                    size INTEGER NOT NULL,
+                    md5 TEXT NOT NULL,
+                    etag TEXT NOT NULL,
+                    content_type TEXT,
+                    created_at REAL NOT NULL,
+                    is_latest INTEGER NOT NULL DEFAULT 0,
+                    metadata TEXT,
+                    block_index TEXT NOT NULL
+                )
+            ''')
+            cursor.execute('''
                 CREATE INDEX IF NOT EXISTS idx_uploads_bucket_key 
                 ON upload_sessions(bucket, key, status)
             ''')
@@ -182,7 +191,27 @@ class MetaStore:
                 CREATE INDEX IF NOT EXISTS idx_objects_bucket 
                 ON objects(bucket)
             ''')
+            cursor.execute('''
+                CREATE INDEX IF NOT EXISTS idx_versions_bucket_key 
+                ON object_versions(bucket, key, created_at DESC)
+            ''')
+            cursor.execute('''
+                CREATE INDEX IF NOT EXISTS idx_versions_is_latest 
+                ON object_versions(bucket, key, is_latest)
+            ''')
             conn.commit()
+
+    @contextmanager
+    def _get_read_connection(self):
+        with self._rw_lock.acquire_read():
+            with self._connection_pool.get_connection() as conn:
+                yield conn
+
+    @contextmanager
+    def _get_write_connection(self):
+        with self._rw_lock.acquire_write():
+            with self._connection_pool.get_connection() as conn:
+                yield conn
 
     def create_upload_session(
         self,
@@ -208,7 +237,7 @@ class MetaStore:
             metadata=metadata or {},
             parts={}
         )
-        with self._get_connection() as conn:
+        with self._get_write_connection() as conn:
             cursor = conn.cursor()
             cursor.execute('''
                 INSERT INTO upload_sessions 
@@ -225,7 +254,7 @@ class MetaStore:
         return session
 
     def get_upload_session(self, upload_id: str) -> Optional[UploadSession]:
-        with self._get_connection() as conn:
+        with self._get_read_connection() as conn:
             cursor = conn.cursor()
             cursor.execute('''
                 SELECT * FROM upload_sessions WHERE upload_id = ?
@@ -240,7 +269,7 @@ class MetaStore:
 
     def update_upload_session(self, session: UploadSession) -> bool:
         session.updated_at = time.time()
-        with self._get_connection() as conn:
+        with self._get_write_connection() as conn:
             cursor = conn.cursor()
             cursor.execute('''
                 UPDATE upload_sessions SET
@@ -264,7 +293,7 @@ class MetaStore:
             return cursor.rowcount > 0
 
     def delete_upload_session(self, upload_id: str) -> bool:
-        with self._get_connection() as conn:
+        with self._get_write_connection() as conn:
             cursor = conn.cursor()
             cursor.execute('''
                 DELETE FROM upload_sessions WHERE upload_id = ?
@@ -275,7 +304,7 @@ class MetaStore:
     def list_expired_upload_sessions(self, ttl_seconds: float) -> List[UploadSession]:
         cutoff = time.time() - ttl_seconds
         sessions = []
-        with self._get_connection() as conn:
+        with self._get_read_connection() as conn:
             cursor = conn.cursor()
             cursor.execute('''
                 SELECT * FROM upload_sessions 
@@ -312,8 +341,14 @@ class MetaStore:
             metadata=metadata or {},
             block_index=block_index
         )
-        with self._get_connection() as conn:
+        with self._get_write_connection() as conn:
             cursor = conn.cursor()
+            existing = cursor.execute('''
+                SELECT created_at FROM objects WHERE bucket = ? AND key = ?
+            ''', (bucket, key)).fetchone()
+            if existing:
+                obj.created_at = existing[0]
+
             cursor.execute('''
                 INSERT OR REPLACE INTO objects
                 (bucket, key, size, md5, etag, content_type, 
@@ -325,11 +360,51 @@ class MetaStore:
                 json.dumps(obj.metadata) if obj.metadata else '{}',
                 json.dumps(obj.block_index)
             ))
+
+            if self._config.enable_versioning:
+                cursor.execute('''
+                    UPDATE object_versions SET is_latest = 0
+                    WHERE bucket = ? AND key = ? AND is_latest = 1
+                ''', (bucket, key))
+
+                import uuid
+                version_id = 'v-' + uuid.uuid4().hex[:16] + '-' + str(int(now * 1000))
+                cursor.execute('''
+                    INSERT INTO object_versions 
+                    (version_id, bucket, key, size, md5, etag, content_type, 
+                     created_at, is_latest, metadata, block_index)
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                ''', (
+                    version_id, bucket, key, size, md5, etag, content_type,
+                    now,
+                    json.dumps(metadata or {}),
+                    json.dumps(block_index)
+                ))
+
+                cursor.execute('''
+                    SELECT COUNT(*) FROM object_versions WHERE bucket = ? AND key = ?
+                ''', (bucket, key))
+                version_count = cursor.fetchone()[0]
+
+                if version_count > self._config.max_versions_per_object:
+                    cursor.execute('''
+                        SELECT version_id FROM object_versions 
+                        WHERE bucket = ? AND key = ? 
+                        ORDER BY created_at ASC 
+                        LIMIT ?
+                    ''', (bucket, key, version_count - self._config.max_versions_per_object))
+
+                    for row in cursor.fetchall():
+                        old_version_id = row[0]
+                        cursor.execute('''
+                            DELETE FROM object_versions WHERE version_id = ?
+                        ''', (old_version_id,))
+
             conn.commit()
         return obj
 
     def get_object(self, bucket: str, key: str) -> Optional[ObjectMetadata]:
-        with self._get_connection() as conn:
+        with self._get_read_connection() as conn:
             cursor = conn.cursor()
             cursor.execute('''
                 SELECT * FROM objects WHERE bucket = ? AND key = ?
@@ -346,7 +421,7 @@ class MetaStore:
         obj = self.get_object(bucket, key)
         if obj is None:
             return None
-        with self._get_connection() as conn:
+        with self._get_write_connection() as conn:
             cursor = conn.cursor()
             cursor.execute('''
                 DELETE FROM objects WHERE bucket = ? AND key = ?
@@ -356,7 +431,7 @@ class MetaStore:
 
     def list_objects(self, bucket: str, prefix: str = '', limit: int = 1000) -> List[ObjectMetadata]:
         objects = []
-        with self._get_connection() as conn:
+        with self._get_read_connection() as conn:
             cursor = conn.cursor()
             if prefix:
                 cursor.execute('''
@@ -391,7 +466,7 @@ class MetaStore:
         exclude_bucket: Optional[str] = None,
         exclude_key: Optional[str] = None
     ) -> bool:
-        with self._get_connection() as conn:
+        with self._get_read_connection() as conn:
             cursor = conn.cursor()
             if exclude_bucket and exclude_key:
                 cursor.execute('''
@@ -408,6 +483,19 @@ class MetaStore:
                             return True
                 except Exception:
                     pass
+
+            cursor.execute('''
+                SELECT block_index FROM object_versions
+            ''')
+            for row in cursor.fetchall():
+                try:
+                    block_index = json.loads(row[0])
+                    for block_info in block_index:
+                        if block_info.get('hash') == block_hash:
+                            return True
+                except Exception:
+                    pass
+
             cursor.execute('SELECT parts FROM upload_sessions')
             for row in cursor.fetchall():
                 try:
@@ -421,7 +509,7 @@ class MetaStore:
 
     def get_all_block_references(self) -> set:
         block_hashes = set()
-        with self._get_connection() as conn:
+        with self._get_read_connection() as conn:
             cursor = conn.cursor()
             cursor.execute('''
                 SELECT block_index FROM objects
@@ -434,6 +522,19 @@ class MetaStore:
                             block_hashes.add(block_info['hash'])
                 except Exception:
                     pass
+
+            cursor.execute('''
+                SELECT block_index FROM object_versions
+            ''')
+            for row in cursor.fetchall():
+                try:
+                    block_index = json.loads(row[0])
+                    for block_info in block_index:
+                        if 'hash' in block_info:
+                            block_hashes.add(block_info['hash'])
+                except Exception:
+                    pass
+
             cursor.execute('''
                 SELECT parts FROM upload_sessions
             ''')
@@ -447,9 +548,8 @@ class MetaStore:
                     pass
         return block_hashes
 
+    def get_stats(self) -> dict:
+        return self._connection_pool.get_stats()
+
     def close(self) -> None:
-        if hasattr(self._local, 'conn'):
-            try:
-                self._local.conn.close()
-            except Exception:
-                pass
+        self._connection_pool.close()
